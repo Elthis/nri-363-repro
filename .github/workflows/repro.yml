@@ -1,0 +1,106 @@
+name: nri-363 repro (CRI-O + kubeadm)
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  CRIO_VERSION: v1.37.4
+  K8S_MINOR: v1.37
+  CRI_SOCKET: unix:///var/run/crio/crio.sock
+
+jobs:
+  crio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: probe/go.mod
+          cache-dependency-path: probe/go.sum
+
+      - name: Build NRI plugins
+        run: |
+          mkdir -p bin
+          (cd probe && go build -o ../bin/netns-probe .)
+          git clone --depth 1 --branch v0.12.5 https://github.com/containerd/nri /tmp/nri
+          (cd /tmp/nri/plugins/logger && go build -o "$GITHUB_WORKSPACE/bin/nri-logger" .)
+
+      - name: Prepare host
+        run: |
+          sudo swapoff -a
+          sudo modprobe -a overlay br_netfilter
+          sudo sysctl -w net.ipv4.ip_forward=1 net.bridge.bridge-nf-call-iptables=1
+
+      - name: Install CRI-O ${{ env.CRIO_VERSION }}
+        run: |
+          curl -fsSL "https://storage.googleapis.com/cri-o/artifacts/cri-o.amd64.${CRIO_VERSION}.tar.gz" | tar xz
+          (cd cri-o && sudo bash ./install)
+          sudo mv /etc/cni/net.d/10-crio-bridge.conflist.disabled /etc/cni/net.d/10-crio-bridge.conflist
+          sudo systemctl daemon-reload
+          sudo systemctl enable --now crio
+          sudo crictl version
+
+      - name: Install kubeadm ${{ env.K8S_MINOR }}
+        run: |
+          sudo mkdir -p /etc/apt/keyrings
+          curl -fsSL "https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/deb/Release.key" \
+            | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/kubernetes.gpg] https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/deb/ /" \
+            | sudo tee /etc/apt/sources.list.d/kubernetes.list
+          sudo apt-get update
+          sudo apt-get install -y kubelet kubeadm kubectl
+
+      - name: Create cluster
+        run: |
+          sudo kubeadm init --cri-socket "$CRI_SOCKET" --pod-network-cidr 10.85.0.0/16
+          mkdir -p ~/.kube
+          sudo cp /etc/kubernetes/admin.conf ~/.kube/config
+          sudo chown "$(id -u):$(id -g)" ~/.kube/config
+          kubectl taint nodes --all node-role.kubernetes.io/control-plane-
+          kubectl wait --for=condition=Ready node --all --timeout=180s
+          kubectl version
+          kubectl get nodes -o wide
+
+      - name: Start NRI plugins
+        run: |
+          sudo nohup ./bin/netns-probe >netns-probe.log 2>&1 &
+          sudo nohup ./bin/nri-logger -idx 20 -events CreateContainer >nri-logger.log 2>&1 &
+          sleep 5
+          sudo journalctl -u crio --no-pager | grep -i "plugin" | tail -5
+
+      - name: Create hostNetwork and pod-network pods
+        run: |
+          kubectl apply -f manifests/pods.yaml
+          kubectl wait --for=condition=Ready pod --all -n nri-363 --timeout=180s
+          kubectl get pods -n nri-363 -o wide
+
+      - name: "Result: what NRI reported in CreateContainer"
+        run: |
+          cat netns-probe.log
+
+      - name: "Result: sandbox spec namespaces (crictl inspectp)"
+        run: |
+          for pod in hostnet podnet; do
+            id=$(sudo crictl pods --namespace nri-363 --name "$pod" -q)
+            echo "== $pod ($id)"
+            sudo crictl inspectp "$id" | jq '.info.runtimeSpec.linux.namespaces'
+          done
+
+      - name: Collect logs
+        if: always()
+        run: |
+          sudo journalctl -u crio --no-pager >crio.log
+          sudo journalctl -u kubelet --no-pager >kubelet.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs
+          path: |
+            netns-probe.log
+            nri-logger.log
+            crio.log
+            kubelet.log
