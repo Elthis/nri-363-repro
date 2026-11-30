@@ -31,6 +31,10 @@ jobs:
 
       - name: Prepare host
         run: |
+          # free disk space, otherwise kubelet sets DiskPressure and pods never get scheduled
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
           sudo swapoff -a
           sudo modprobe -a overlay br_netfilter
           sudo sysctl -w net.ipv4.ip_forward=1 net.bridge.bridge-nf-call-iptables=1
@@ -75,7 +79,8 @@ jobs:
       - name: Create hostNetwork and pod-network pods
         run: |
           kubectl apply -f manifests/pods.yaml
-          kubectl wait --for=condition=Ready pod --all -n nri-363 --timeout=180s
+          kubectl wait --for=condition=Ready pod --all -n nri-363 --timeout=180s \
+            || { kubectl describe nodes; kubectl describe pods -n nri-363; exit 1; }
           kubectl get pods -n nri-363 -o wide
 
       - name: "Result: what NRI reported in CreateContainer"
@@ -104,7 +109,8 @@ jobs:
       - name: "Injector case: create annotated pods"
         run: |
           kubectl apply -f manifests/netdev-pods.yaml
-          kubectl wait --for=condition=Ready pod/netdev-hostnet pod/netdev-podnet -n nri-363 --timeout=180s
+          kubectl wait --for=condition=Ready pod/netdev-hostnet pod/netdev-podnet -n nri-363 --timeout=180s \
+            || { kubectl describe nodes; kubectl describe pods -n nri-363; exit 1; }
           kubectl get pods -n nri-363 -o wide
 
       - name: "Result: injector case, host interfaces"
