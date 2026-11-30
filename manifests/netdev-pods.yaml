@@ -1,0 +1,33 @@
+# Pods for the network-device-injector sample plugin.
+# netdev-hostnet: hostNetwork pod; the plugin should refuse it, but on CRI-O
+#                 it gets a netns path and changes the host's dummy0.
+# netdev-podnet:  control pod; dummy1 should be moved into the pod netns.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: netdev-hostnet
+  namespace: nri-363
+  annotations:
+    netdevice.noderesource.dev: |
+      - name: dummy0
+        new_name: eth33
+spec:
+  hostNetwork: true
+  containers:
+    - name: app
+      image: registry.k8s.io/pause:3.10
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: netdev-podnet
+  namespace: nri-363
+  annotations:
+    netdevice.noderesource.dev: |
+      - name: dummy1
+        new_name: eth34
+spec:
+  hostNetwork: false
+  containers:
+    - name: app
+      image: registry.k8s.io/pause:3.10

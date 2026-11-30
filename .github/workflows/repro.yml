@@ -27,6 +27,7 @@ jobs:
           (cd probe && go build -o ../bin/netns-probe .)
           git clone --depth 1 --branch v0.12.5 https://github.com/containerd/nri /tmp/nri
           (cd /tmp/nri/plugins/logger && go build -o "$GITHUB_WORKSPACE/bin/nri-logger" .)
+          (cd /tmp/nri/plugins/network-device-injector && go build -o "$GITHUB_WORKSPACE/bin/network-device-injector" .)
 
       - name: Prepare host
         run: |
@@ -89,6 +90,42 @@ jobs:
             sudo crictl inspectp "$id" | jq '.info.runtimeSpec.linux.namespaces'
           done
 
+      - name: "Injector case: create dummy0 and dummy1 on the host"
+        run: |
+          sudo ip link add dummy0 type dummy
+          sudo ip link add dummy1 type dummy
+          ip -br link show type dummy
+
+      - name: "Injector case: start network-device-injector"
+        run: |
+          sudo nohup ./bin/network-device-injector -idx 30 -verbose >network-device-injector.log 2>&1 &
+          sleep 5
+
+      - name: "Injector case: create annotated pods"
+        run: |
+          kubectl apply -f manifests/netdev-pods.yaml
+          kubectl wait --for=condition=Ready pod/netdev-hostnet pod/netdev-podnet -n nri-363 --timeout=180s
+          kubectl get pods -n nri-363 -o wide
+
+      - name: "Result: injector case, host interfaces"
+        run: |
+          echo "== host links (expected on CRI-O: dummy0 renamed to eth33 on the host, alias dummy0)"
+          ip -br link
+          ip -d link show eth33 || true
+
+      - name: "Result: injector case, control pod netns"
+        run: |
+          id=$(sudo crictl pods --namespace nri-363 --name netdev-podnet -q)
+          netns=$(sudo crictl inspectp "$id" | jq -r '.info.runtimeSpec.linux.namespaces[] | select(.type=="network") | .path')
+          echo "== links in $netns (eth34 should be here)"
+          sudo ip -n "$(basename "$netns")" -br link
+
+      - name: "Result: injector case, plugin log"
+        run: |
+          cat network-device-injector.log
+          echo "== netns-probe"
+          grep -A2 "pod=netdev-" netns-probe.log
+
       - name: Collect logs
         if: always()
         run: |
@@ -102,5 +139,6 @@ jobs:
           path: |
             netns-probe.log
             nri-logger.log
+            network-device-injector.log
             crio.log
             kubelet.log
