@@ -1,51 +1,140 @@
-name: nri-363 repro (CRI-O + kubeadm)
+name: nri-363 repro (kubeadm + CRI-O / containerd)
 
 on:
   push:
   workflow_dispatch:
 
 env:
-  CRIO_VERSION: v1.37.4
   K8S_MINOR: v1.37
-  CRI_SOCKET: unix:///var/run/crio/crio.sock
+  CRIO_VERSION: v1.37.4
+  CONTAINERD_VERSION: 2.3.4
+  # klihub's proposal for containerd/nri#363
+  KLIHUB_NRI_REF: devel/linux-namespace-info
+  KLIHUB_RUNTIME_REF: devel/nri-linux-namespace-info
 
 jobs:
-  crio:
+  repro:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: crio-release
+            runtime: crio
+            source: release
+          - name: crio-klihub
+            runtime: crio
+            source: klihub
+          - name: containerd-release
+            runtime: containerd
+            source: release
+          - name: containerd-klihub
+            runtime: containerd
+            source: klihub
+    env:
+      CRI_SOCKET: ${{ matrix.runtime == 'crio' && 'unix:///var/run/crio/crio.sock' || 'unix:///run/containerd/containerd.sock' }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: probe/go.mod
-          cache-dependency-path: probe/go.sum
-
-      - name: Build NRI plugins
-        run: |
-          mkdir -p bin
-          (cd probe && go build -o ../bin/netns-probe .)
-          git clone --depth 1 --branch v0.12.5 https://github.com/containerd/nri /tmp/nri
-          (cd /tmp/nri/plugins/logger && go build -o "$GITHUB_WORKSPACE/bin/nri-logger" .)
-          (cd /tmp/nri/plugins/network-device-injector && go build -o "$GITHUB_WORKSPACE/bin/network-device-injector" .)
+          go-version: stable
+          cache: false
 
       - name: Prepare host
         run: |
           # free disk space, otherwise kubelet sets DiskPressure and pods never get scheduled
-          df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
           sudo swapoff -a
           sudo modprobe -a overlay br_netfilter
           sudo sysctl -w net.ipv4.ip_forward=1 net.bridge.bridge-nf-call-iptables=1
 
-      - name: Install CRI-O ${{ env.CRIO_VERSION }}
+      - name: Build NRI plugins
+        run: |
+          if [ "${{ matrix.source }}" = klihub ]; then
+            git clone https://github.com/klihub/nri /tmp/nri
+            git -C /tmp/nri checkout "$KLIHUB_NRI_REF"
+          else
+            git clone --branch v0.12.5 https://github.com/containerd/nri /tmp/nri
+          fi
+          echo "NRI plugins from: $(git -C /tmp/nri remote get-url origin) $(git -C /tmp/nri rev-parse HEAD)"
+          mkdir -p bin
+          (cd probe && go build -o ../bin/netns-probe .)
+          (cd /tmp/nri/plugins/logger && go build -o "$GITHUB_WORKSPACE/bin/nri-logger" .)
+          (cd /tmp/nri/plugins/network-device-injector && go build -o "$GITHUB_WORKSPACE/bin/network-device-injector" .)
+
+      # The CRI-O bundle also provides crictl and the CNI plugins for the containerd jobs.
+      - name: Download CRI-O ${{ env.CRIO_VERSION }} bundle
         run: |
           curl -fsSL "https://storage.googleapis.com/cri-o/artifacts/cri-o.amd64.${CRIO_VERSION}.tar.gz" | tar xz
+
+      - name: Check out klihub runtime branch
+        if: matrix.source == 'klihub'
+        uses: actions/checkout@v4
+        with:
+          repository: klihub/${{ matrix.runtime == 'crio' && 'cri-o' || 'containerd' }}
+          ref: ${{ env.KLIHUB_RUNTIME_REF }}
+          path: src/runtime
+
+      - name: Build klihub runtime
+        if: matrix.source == 'klihub'
+        run: |
+          echo "runtime from: klihub $(git -C src/runtime rev-parse HEAD)"
+          sudo apt-get update
+          sudo apt-get install -y libbtrfs-dev libgpgme-dev libgpg-error-dev libassuan-dev \
+            libseccomp-dev libsystemd-dev libselinux1-dev pkg-config
+          if [ "${{ matrix.runtime }}" = crio ]; then
+            make -C src/runtime bin/crio
+          else
+            make -C src/runtime bin/containerd bin/containerd-shim-runc-v2
+          fi
+          ls -l src/runtime/bin
+
+      - name: Install CRI-O
+        if: matrix.runtime == 'crio'
+        run: |
           (cd cri-o && sudo bash ./install)
+          if [ "${{ matrix.source }}" = klihub ]; then
+            sudo install -m 755 src/runtime/bin/crio /usr/local/bin/crio
+          fi
           sudo mv /etc/cni/net.d/10-crio-bridge.conflist.disabled /etc/cni/net.d/10-crio-bridge.conflist
           sudo systemctl daemon-reload
           sudo systemctl enable --now crio
+          crio version
+          sudo crictl version
+
+      - name: Install containerd
+        if: matrix.runtime == 'containerd'
+        run: |
+          # the runner image runs docker's containerd; replace it
+          sudo systemctl stop docker.socket docker containerd
+          if [ "${{ matrix.source }}" = klihub ]; then
+            sudo install -m 755 src/runtime/bin/containerd src/runtime/bin/containerd-shim-runc-v2 /usr/local/bin/
+          else
+            curl -fsSL "https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz" \
+              | sudo tar xz -C /usr/local
+          fi
+          printf '%s\n' '[Unit]' 'Description=containerd' 'After=network.target' \
+            '[Service]' 'ExecStart=/usr/local/bin/containerd' 'Delegate=yes' 'KillMode=process' \
+            'Restart=always' 'LimitNOFILE=infinity' '[Install]' 'WantedBy=multi-user.target' \
+            | sudo tee /etc/systemd/system/containerd.service
+          sudo mkdir -p /etc/containerd
+          /usr/local/bin/containerd config default | sed 's/SystemdCgroup = false/SystemdCgroup = true/' \
+            | sudo tee /etc/containerd/config.toml >/dev/null
+          grep -q 'SystemdCgroup = true' /etc/containerd/config.toml
+          # CNI plugins, bridge config and crictl from the CRI-O bundle
+          sudo install -D -m 755 -t /opt/cni/bin cri-o/cni-plugins/*
+          sudo install -D -m 644 cri-o/contrib/10-crio-bridge.conflist.disabled /etc/cni/net.d/10-bridge.conflist
+          sudo install -m 755 cri-o/bin/crictl /usr/local/bin/crictl
+          echo "runtime-endpoint: $CRI_SOCKET" | sudo tee /etc/crictl.yaml
+          sudo systemctl daemon-reload
+          sudo systemctl enable containerd
+          sudo systemctl restart containerd
+          sleep 3
+          /usr/local/bin/containerd --version
           sudo crictl version
 
       - name: Install kubeadm ${{ env.K8S_MINOR }}
@@ -66,7 +155,6 @@ jobs:
           sudo chown "$(id -u):$(id -g)" ~/.kube/config
           kubectl taint nodes --all node-role.kubernetes.io/control-plane-
           kubectl wait --for=condition=Ready node --all --timeout=180s
-          kubectl version
           kubectl get nodes -o wide
 
       - name: Start NRI plugins
@@ -74,7 +162,7 @@ jobs:
           sudo nohup ./bin/netns-probe >netns-probe.log 2>&1 &
           sudo nohup ./bin/nri-logger -idx 20 -events CreateContainer >nri-logger.log 2>&1 &
           sleep 5
-          sudo journalctl -u crio --no-pager | grep -i "plugin" | tail -5
+          cat netns-probe.log
 
       - name: Create hostNetwork and pod-network pods
         run: |
@@ -109,14 +197,18 @@ jobs:
       - name: "Injector case: create annotated pods"
         run: |
           kubectl apply -f manifests/netdev-pods.yaml
-          kubectl wait --for=condition=Ready pod/netdev-hostnet pod/netdev-podnet -n nri-363 --timeout=180s \
+          kubectl wait --for=condition=Ready pod/netdev-podnet -n nri-363 --timeout=180s \
             || { kubectl describe nodes; kubectl describe pods -n nri-363; exit 1; }
+          # netdev-hostnet starts only if the injector does not refuse it
+          kubectl wait --for=condition=Ready pod/netdev-hostnet -n nri-363 --timeout=60s || true
           kubectl get pods -n nri-363 -o wide
+          echo "== events of netdev-hostnet"
+          kubectl get events -n nri-363 --field-selector involvedObject.name=netdev-hostnet
 
       - name: "Result: injector case, host interfaces"
         run: |
-          echo "== host links (expected on CRI-O: dummy0 renamed to eth33 on the host, alias dummy0)"
-          ip -br link
+          echo "== dummy links on the host (dummy0 should still be here, eth33 should not)"
+          ip -br link show type dummy
           ip -d link show eth33 || true
 
       - name: "Result: injector case, control pod netns"
@@ -129,22 +221,40 @@ jobs:
       - name: "Result: injector case, plugin log"
         run: |
           cat network-device-injector.log
-          echo "== netns-probe"
-          grep -A2 "pod=netdev-" netns-probe.log
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## ${{ matrix.name }}"
+            echo '```'
+            sudo crictl version | grep -E 'RuntimeName|RuntimeVersion'
+            echo
+            grep -A6 '^CreateContainer' netns-probe.log
+            echo
+            echo "netdev-hostnet phase: $(kubectl get pod netdev-hostnet -n nri-363 -o jsonpath='{.status.phase}')"
+            echo "host dummy links:"
+            ip -br link show type dummy
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY" 2>&1 || true
+
+      - name: Check host network detection
+        if: always()
+        run: bash check.sh "${{ matrix.name }}"
 
       - name: Collect logs
         if: always()
         run: |
-          sudo journalctl -u crio --no-pager >crio.log
+          sudo journalctl -u ${{ matrix.runtime }} --no-pager >${{ matrix.runtime }}.log
           sudo journalctl -u kubelet --no-pager >kubelet.log
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: logs
+          name: logs-${{ matrix.name }}
           path: |
             netns-probe.log
             nri-logger.log
             network-device-injector.log
-            crio.log
+            ${{ matrix.runtime }}.log
             kubelet.log

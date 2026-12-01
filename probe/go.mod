@@ -16,3 +16,5 @@ require (
 	google.golang.org/grpc v1.65.1 // indirect
 	google.golang.org/protobuf v1.34.1 // indirect
 )
+
+replace github.com/containerd/nri => github.com/klihub/nri v0.12.6-0.20261201074911-f7e5d2de396c
