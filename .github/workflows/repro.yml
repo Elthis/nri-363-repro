@@ -36,9 +36,9 @@ jobs:
     env:
       CRI_SOCKET: ${{ matrix.runtime == 'crio' && 'unix:///var/run/crio/crio.sock' || 'unix:///run/containerd/containerd.sock' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
           cache: false
@@ -73,7 +73,7 @@ jobs:
 
       - name: Check out klihub runtime branch
         if: matrix.source == 'klihub'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: klihub/${{ matrix.runtime == 'crio' && 'cri-o' || 'containerd' }}
           ref: ${{ env.KLIHUB_RUNTIME_REF }}
@@ -166,6 +166,9 @@ jobs:
 
       - name: Create hostNetwork and pod-network pods
         run: |
+          # pods are refused until the namespace's default ServiceAccount exists
+          kubectl create namespace nri-363
+          kubectl wait --for=create serviceaccount/default -n nri-363 --timeout=60s
           kubectl apply -f manifests/pods.yaml
           kubectl wait --for=condition=Ready pod --all -n nri-363 --timeout=180s \
             || { kubectl describe nodes; kubectl describe pods -n nri-363; exit 1; }
@@ -238,8 +241,8 @@ jobs:
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY" 2>&1 || true
 
+      # runs only when all steps passed, so it never warns about steps that did not run
       - name: Check host network detection
-        if: always()
         run: bash check.sh "${{ matrix.name }}"
 
       - name: Collect logs
@@ -248,7 +251,7 @@ jobs:
           sudo journalctl -u ${{ matrix.runtime }} --no-pager >${{ matrix.runtime }}.log
           sudo journalctl -u kubelet --no-pager >kubelet.log
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: logs-${{ matrix.name }}

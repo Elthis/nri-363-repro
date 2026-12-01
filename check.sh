@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Warn when a plugin could not tell host network correctly.
-# Reads netns-probe.log and the host interfaces. Prints GitHub warning
-# annotations and adds them to the job summary. Never fails the job.
+# Reads netns-probe.log and the host interfaces. Prints one GitHub warning
+# annotation per problem and adds it to the job summary. Never fails the job.
 set -uo pipefail
 
 job=$1
@@ -18,20 +18,16 @@ probe_line() {
 	grep -A6 "^CreateContainer pod=$1 " netns-probe.log | grep -F "$2" | head -1 | sed 's/^[^:]*: *//'
 }
 
-check_pod() {
-	local pod=$1 expected=$2 who line host reported spec guess
+not_reported=false
 
-	if ! grep -q "^CreateContainer pod=$pod " netns-probe.log; then
-		warn "$pod: no CreateContainer event seen by netns-probe"
-		return
-	fi
+check_pod() {
+	local pod=$1 expected=$2 who line host spec guess
 
 	for who in PodSandbox Container; do
 		line=$(probe_line "$pod" "$who.IsHostNetwork():")
 		host=$(sed -n 's/.*host=\([a-z]*\).*/\1/p' <<<"$line")
-		reported=$(sed -n 's/.*reported=\([a-z]*\).*/\1/p' <<<"$line")
-		if [ "$reported" != true ]; then
-			warn "$pod: $who.IsHostNetwork() not reported by the runtime, plugins can only guess"
+		if ! grep -q "reported=true" <<<"$line"; then
+			not_reported=true
 		elif [ "$host" != "$expected" ]; then
 			warn "$pod: $who.IsHostNetwork() says host=$host, expected $expected"
 		fi
@@ -48,20 +44,22 @@ check_pod() {
 	*) guess=false ;;
 	esac
 	if [ "$guess" != "$expected" ]; then
-		warn "$pod: guessing from PodSandbox.Linux.Namespaces (empty path = host) gives hostNetwork=$guess, expected $expected ($spec)"
+		warn "$pod: guessing from the sandbox netns path (empty = host) gives hostNetwork=$guess, expected $expected"
 	fi
 }
 
 check_pod hostnet true
 check_pod podnet false
 
-# Injector case: the plugin must refuse netdev-hostnet and leave the host alone.
-if ip link show eth33 >/dev/null 2>&1 || ! ip link show dummy0 >/dev/null 2>&1; then
-	warn "network-device-injector changed the host network: dummy0 was renamed to eth33 in the host netns"
+if [ "$not_reported" = true ]; then
+	warn "the runtime does not report the network namespace mode (IsHostNetwork() reported=false), plugins can only guess from netns paths"
 fi
-phase=$(kubectl get pod netdev-hostnet -n nri-363 -o jsonpath='{.status.phase}' 2>/dev/null)
-if [ "$phase" = Running ]; then
-	warn "network-device-injector did not refuse the hostNetwork pod netdev-hostnet"
+
+# Injector case: the plugin must refuse netdev-hostnet and leave the host alone.
+if ip link show eth33 >/dev/null 2>&1; then
+	warn "network-device-injector did not refuse the hostNetwork pod and renamed the host's dummy0 to eth33"
+elif [ "$(kubectl get pod netdev-hostnet -n nri-363 -o jsonpath='{.status.phase}')" = Running ]; then
+	warn "network-device-injector did not refuse the hostNetwork pod"
 fi
 
 if [ "$warnings" = 0 ]; then
